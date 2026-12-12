@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -61,3 +62,12 @@ func (a testAddr) String() string {
 }
 
 var _ net.Addr = testAddr("")
+
+func TestSummarize(t *testing.T) {
+	if got, want := Summarize(errors.New("asset \"sb\"\nSHA-256  mismatch")), `asset "sb" SHA-256 mismatch`; got != want {
+		t.Fatalf("Summarize() = %q, want %q", got, want)
+	}
+	if got := Summarize(errors.New(strings.Repeat("x", 1000))); len(got) > 250 {
+		t.Fatalf("Summarize() is %d bytes long", len(got))
+	}
+}

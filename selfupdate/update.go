@@ -3,6 +3,7 @@ package selfupdate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/Masterminds/semver/v3"
 )
+
+const binaryAssetName = "sb_linux_amd64"
 
 type Reporter interface {
 	Info(string)
@@ -48,6 +51,7 @@ type Candidate struct {
 type Source struct {
 	ProxyBaseURL string
 	GitHubURL    string
+	HandoffURL   string
 	Client       *http.Client
 	Verbose      bool
 	Reporter     Reporter
@@ -63,19 +67,54 @@ func NewSource(proxyBaseURL string, verbose bool, reporter Reporter) (*Source, e
 	return &Source{
 		ProxyBaseURL: proxyBaseURL,
 		GitHubURL:    "https://api.github.com/repos/saltyorg/sb-go/releases",
+		HandoffURL:   "https://api.github.com/repos/saltyorg/sb-rust/releases",
 		Client:       release.HTTPClient(30 * time.Second),
 		Verbose:      verbose,
 		Reporter:     reporter,
 	}, nil
 }
 
+// lookupError keeps why each source failed. Its first reason is the proxy's.
+type lookupError struct {
+	proxy, github error
+}
+
+func (e *lookupError) Error() string {
+	return fmt.Sprintf("%v; fallback GitHub API request failed: %v", e.proxy, e.github)
+}
+
+func (e *lookupError) Unwrap() []error { return []error{e.proxy, e.github} }
+
+// describeLookup names GitHub's reason; the proxy's is reported on its own.
+func describeLookup(err error) string {
+	if failed, ok := errors.AsType[*lookupError](err); ok {
+		err = failed.github
+	}
+	return release.Describe(err)
+}
+
 func (s *Source) List(ctx context.Context) ([]Release, error) {
-	proxyURL := fmt.Sprintf("%s?url=%s", s.ProxyBaseURL, url.QueryEscape(s.GitHubURL))
+	return s.lookup(ctx, s.GitHubURL, func(releases []Release) error {
+		if len(releases) == 0 {
+			return release.InvalidResponse("returned no releases", nil)
+		}
+		if err := releaseListUsabilityError(releases); err != nil {
+			return release.InvalidResponse("returned unusable release metadata", err)
+		}
+		return nil
+	})
+}
+
+func (s *Source) lookup(ctx context.Context, githubURL string, usable func([]Release) error) ([]Release, error) {
+	proxyURL := fmt.Sprintf("%s?url=%s", s.ProxyBaseURL, url.QueryEscape(githubURL))
 	s.debugf("requesting release metadata through the SVM proxy")
-	releases, proxyErr := s.list(ctx, proxyURL)
+	releases, proxyErr := s.list(ctx, proxyURL, usable)
 	if proxyErr == nil {
 		s.debugf("SVM proxy release metadata is usable")
 		return releases, nil
+	}
+	if ctx.Err() != nil {
+		return nil, proxyErr
 	}
 	s.warnOnce.Do(func() {
 		if s.Reporter != nil && !s.Verbose {
@@ -83,9 +122,9 @@ func (s *Source) List(ctx context.Context) ([]Release, error) {
 		}
 	})
 	s.debugf("SVM proxy unavailable or unusable (%v); trying GitHub directly", proxyErr)
-	releases, githubErr := s.list(ctx, s.GitHubURL)
+	releases, githubErr := s.list(ctx, githubURL, usable)
 	if githubErr != nil {
-		return nil, fmt.Errorf("%w; fallback GitHub API request failed: %w", proxyErr, githubErr)
+		return nil, &lookupError{proxy: proxyErr, github: githubErr}
 	}
 	s.successOnce.Do(func() {
 		if s.Reporter != nil && !s.Verbose {
@@ -102,7 +141,7 @@ func (s *Source) debugf(format string, args ...any) {
 	}
 }
 
-func (s *Source) list(ctx context.Context, endpoint string) ([]Release, error) {
+func (s *Source) list(ctx context.Context, endpoint string, usable func([]Release) error) ([]Release, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create release request: %w", err)
@@ -120,48 +159,19 @@ func (s *Source) list(ctx context.Context, endpoint string) ([]Release, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&releases); err != nil {
 		return nil, release.InvalidResponse("returned invalid JSON", err)
 	}
-	if len(releases) == 0 {
-		return nil, release.InvalidResponse("returned no releases", nil)
-	}
-	if err := releaseListUsabilityError(releases); err != nil {
-		return nil, release.InvalidResponse("returned unusable release metadata", err)
+	if err := usable(releases); err != nil {
+		return nil, err
 	}
 	return releases, nil
 }
 
-func releaseListUsabilityError(releases []Release) error {
-	var newest *Release
-	var newestVersion *semver.Version
-	for i := range releases {
-		candidate := &releases[i]
-		if candidate.Draft || candidate.Prerelease {
-			continue
-		}
-		version, err := semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(candidate.TagName), "v"))
-		if err != nil {
-			continue
-		}
-		if newestVersion == nil || version.GreaterThan(newestVersion) {
-			newest = candidate
-			newestVersion = version
-		}
-	}
-	if newest == nil {
-		return fmt.Errorf("no stable releases with valid semantic versions")
-	}
-	for _, raw := range newest.Assets {
-		if raw.Name != "sb_linux_amd64" {
-			continue
-		}
-		if _, err := release.NewAsset(raw.ID, raw.Name, raw.BrowserDownloadURL, raw.Size, raw.Digest); err != nil {
-			return fmt.Errorf("release %s has unusable sb_linux_amd64 metadata: %w", newest.TagName, err)
-		}
-		return nil
-	}
-	return fmt.Errorf("release %s is missing sb_linux_amd64", newest.TagName)
+func parseTag(tag string) (*semver.Version, error) {
+	return semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(tag), "v"))
 }
 
-func Select(releases []Release, current *semver.Version) (Candidate, bool, error) {
+// newestStable returns the release with the highest version that is neither a
+// draft nor a prerelease, or nil.
+func newestStable(releases []Release) (*Release, *semver.Version) {
 	var newest *Release
 	var newestVersion *semver.Version
 	for i := range releases {
@@ -169,7 +179,7 @@ func Select(releases []Release, current *semver.Version) (Candidate, bool, error
 		if candidate.Draft || candidate.Prerelease {
 			continue
 		}
-		version, err := semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(candidate.TagName), "v"))
+		version, err := parseTag(candidate.TagName)
 		if err != nil {
 			continue
 		}
@@ -178,20 +188,43 @@ func Select(releases []Release, current *semver.Version) (Candidate, bool, error
 			newestVersion = version
 		}
 	}
-	if newest == nil || !newestVersion.GreaterThan(current) {
-		return Candidate{}, false, nil
-	}
-	for _, raw := range newest.Assets {
-		if raw.Name != "sb_linux_amd64" {
+	return newest, newestVersion
+}
+
+// binary returns the release's validated sb asset.
+func (r *Release) binary() (release.Asset, error) {
+	for _, raw := range r.Assets {
+		if raw.Name != binaryAssetName {
 			continue
 		}
 		asset, err := release.NewAsset(raw.ID, raw.Name, raw.BrowserDownloadURL, raw.Size, raw.Digest)
 		if err != nil {
-			return Candidate{}, false, fmt.Errorf("release %s has unusable sb_linux_amd64 metadata: %w", newest.TagName, err)
+			return release.Asset{}, fmt.Errorf("release %s has unusable %s metadata: %w", r.TagName, binaryAssetName, err)
 		}
-		return Candidate{Version: newestVersion, Asset: asset}, true, nil
+		return asset, nil
 	}
-	return Candidate{}, false, fmt.Errorf("release %s is missing sb_linux_amd64", newest.TagName)
+	return release.Asset{}, fmt.Errorf("release %s is missing %s", r.TagName, binaryAssetName)
+}
+
+func releaseListUsabilityError(releases []Release) error {
+	newest, _ := newestStable(releases)
+	if newest == nil {
+		return fmt.Errorf("no stable releases with valid semantic versions")
+	}
+	_, err := newest.binary()
+	return err
+}
+
+func Select(releases []Release, current *semver.Version) (Candidate, bool, error) {
+	newest, newestVersion := newestStable(releases)
+	if newest == nil || !newestVersion.GreaterThan(current) {
+		return Candidate{}, false, nil
+	}
+	asset, err := newest.binary()
+	if err != nil {
+		return Candidate{}, false, err
+	}
+	return Candidate{Version: newestVersion, Asset: asset}, true, nil
 }
 
 type Options struct {
@@ -203,6 +236,46 @@ type Options struct {
 	Executable      func() (string, error)
 }
 
+// confirmUpdate asks the question unless the update is already accepted.
+func confirmUpdate(options Options, question string) (bool, error) {
+	if options.AutoAccept {
+		return true, nil
+	}
+	if options.Confirm == nil {
+		return false, fmt.Errorf("update confirmation callback is required")
+	}
+	return options.Confirm(question)
+}
+
+func executablePath(options Options) (string, error) {
+	executable := options.Executable
+	if executable == nil {
+		executable = os.Executable
+	}
+	target, err := executable()
+	if err != nil {
+		return "", fmt.Errorf("get executable path: %w", err)
+	}
+	return target, nil
+}
+
+// downloadBinary stages the verified candidate beside target. The caller owns
+// the staged file.
+func downloadBinary(ctx context.Context, source *Source, candidate Candidate, target string) (string, error) {
+	source.debugf("downloading verified update for %s", candidate.Version)
+	staged, err := release.DownloadVerified(ctx, source.Client, candidate.Asset, 128<<20, filepath.Dir(target), ".sb-update-*")
+	if err != nil {
+		return "", fmt.Errorf("binary update failed: %w", err)
+	}
+	if err := release.ValidateLinuxAMD64(staged); err != nil {
+		_ = os.Remove(staged)
+		return "", fmt.Errorf("binary update failed validation: %w", err)
+	}
+	return staged, nil
+}
+
+// Run moves to sb-rust's newest regular release if there is one, and otherwise
+// updates from sb-go's own releases.
 func Run(ctx context.Context, source *Source, reporter Reporter, options Options) (bool, error) {
 	if reporter == nil {
 		return false, fmt.Errorf("self-update reporter is required")
@@ -217,12 +290,18 @@ func Run(ctx context.Context, source *Source, reporter Reporter, options Options
 	source.debugf("starting self-update process")
 	source.debugf("current version: %s", options.BuildInfo.Version)
 	source.debugf("current git commit: %s", options.BuildInfo.GitCommit)
-	source.debugf("looking for updates in repository: saltyorg/sb-go")
 	source.debugf("auto-update mode: %t", options.AutoAccept)
 	current, err := semver.NewVersion(options.BuildInfo.Version)
 	if err != nil {
 		return false, fmt.Errorf("invalid current version %q: %w", options.BuildInfo.Version, err)
 	}
+	switch result, err := handOff(ctx, source, reporter, options); {
+	case err != nil:
+		return false, err
+	case result != handoffSkipped:
+		return result == handoffDone, nil
+	}
+	source.debugf("looking for updates in repository: saltyorg/sb-go")
 	releases, err := source.List(ctx)
 	if err != nil {
 		return false, fmt.Errorf("check for updates: %w", err)
@@ -240,36 +319,23 @@ func Run(ctx context.Context, source *Source, reporter Reporter, options Options
 		source.debugf("auto-update enabled; proceeding without confirmation")
 	}
 	reporter.Info(fmt.Sprintf("New sb CLI version available: %s (current: %s)", latest.Version, current))
-	if !options.AutoAccept {
-		if options.Confirm == nil {
-			return false, fmt.Errorf("update confirmation callback is required")
-		}
-		confirmed, err := options.Confirm("Do you want to update")
-		if err != nil {
-			return false, err
-		}
-		if !confirmed {
-			reporter.Warning("Update of sb CLI cancelled")
-			return false, nil
-		}
-	}
-	executable := options.Executable
-	if executable == nil {
-		executable = os.Executable
-	}
-	target, err := executable()
+	confirmed, err := confirmUpdate(options, "Do you want to update")
 	if err != nil {
-		return false, fmt.Errorf("get executable path: %w", err)
+		return false, err
 	}
-	source.debugf("downloading verified update for %s", latest.Version)
-	staged, err := release.DownloadVerified(ctx, source.Client, latest.Asset, 128<<20, filepath.Dir(target), ".sb-update-*")
+	if !confirmed {
+		reporter.Warning("Update of sb CLI cancelled")
+		return false, nil
+	}
+	target, err := executablePath(options)
 	if err != nil {
-		return false, fmt.Errorf("binary update failed: %w", err)
+		return false, err
+	}
+	staged, err := downloadBinary(ctx, source, latest, target)
+	if err != nil {
+		return false, err
 	}
 	defer func() { _ = os.Remove(staged) }()
-	if err := release.ValidateLinuxAMD64(staged); err != nil {
-		return false, fmt.Errorf("binary update failed validation: %w", err)
-	}
 	if err := release.Activate(staged, target, 0755); err != nil {
 		return false, fmt.Errorf("binary update failed: %w", err)
 	}

@@ -93,6 +93,11 @@ func Describe(err error) string {
 	return fmt.Sprintf("request failed (%s)", cleanDetail(err.Error()))
 }
 
+// Summarize returns err's own text as one short line.
+func Summarize(err error) string {
+	return cleanDetail(err.Error())
+}
+
 func networkEndpoint(err error) string {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Addr != nil {
