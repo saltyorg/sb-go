@@ -139,9 +139,6 @@ func runSetup(ctx context.Context, task *terminal.Task, verbose bool, branch str
 		if err := saltbox.SaltboxRepo(ctx, phase, verbose, branch); err != nil {
 			return fmt.Errorf("error setting up Saltbox repository: %w", err)
 		}
-		if err := saltbox.InitializeGitHooks(ctx, phase); err != nil {
-			return fmt.Errorf("error initializing Git hooks: %w", err)
-		}
 		return nil
 	}); err != nil {
 		return err

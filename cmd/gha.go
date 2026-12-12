@@ -70,10 +70,6 @@ func newGHACommand() *cobra.Command {
 					return fmt.Errorf("error assigning GHA configuration ownership: %w", err)
 				}
 
-				if err := saltbox.InitializeGitHooks(ctx, task); err != nil {
-					return fmt.Errorf("error initializing Git hooks: %w", err)
-				}
-
 				return nil
 			})
 		},
