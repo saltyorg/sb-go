@@ -25,31 +25,73 @@ import (
 )
 
 // fakeBinaryMarker separates this test binary's own ELF image from what a fake
-// release of it answers to `version --json`. The trial run has an empty
-// environment, so the answer has to travel inside the file.
+// release of it answers to `version --json`, and how its `completion install`
+// behaves. The trial run has an empty environment, so the answers have to
+// travel inside the file.
 const fakeBinaryMarker = "\x00fake-sb-release\x00"
 
+// fakeRecordVariable names a file where the fake's `completion install` notes
+// that it ran, and as which file.
+const fakeRecordVariable = "SB_GO_TEST_FAKE_RECORD"
+
 func TestMain(m *testing.M) {
-	if slices.Equal(os.Args[1:], []string{"version", "--json"}) {
+	switch {
+	case slices.Equal(os.Args[1:], []string{"version", "--json"}):
 		os.Exit(answerAsFakeBinary())
+	case slices.Equal(os.Args[1:], []string{"completion", "install"}):
+		os.Exit(installAsFakeBinary())
 	}
 	os.Exit(m.Run())
 }
 
-func answerAsFakeBinary() int {
+// fakeAnswers returns what the running fake binary answers to `version
+// --json` and how its `completion install` behaves.
+func fakeAnswers() (version, completion string, ok bool) {
 	executable, err := os.Executable()
 	if err != nil {
-		return 90
+		return "", "", false
 	}
 	content, err := os.ReadFile(executable)
 	if err != nil {
-		return 91
+		return "", "", false
 	}
 	index := bytes.LastIndex(content, []byte(fakeBinaryMarker))
 	if index < 0 {
+		return "", "", false
+	}
+	version, completion, _ = strings.Cut(string(content[index+len(fakeBinaryMarker):]), "\x00")
+	return version, completion, true
+}
+
+func installAsFakeBinary() int {
+	_, completion, ok := fakeAnswers()
+	if !ok {
 		return 92
 	}
-	answer := string(content[index+len(fakeBinaryMarker):])
+	if record := os.Getenv(fakeRecordVariable); record != "" {
+		executable, _ := os.Executable()
+		if err := os.WriteFile(record, []byte(executable), 0600); err != nil {
+			return 94
+		}
+	}
+	switch completion {
+	case "hang":
+		time.Sleep(time.Minute)
+	case "fail":
+		fmt.Println("Installed bash completion: /usr/local/share/bash-completion/completions/sb.bash")
+		fmt.Fprintln(os.Stderr, "✗ could not write /etc/fish/completions/sb.fish")
+		return 1
+	}
+	fmt.Println("Installed bash completion: /usr/local/share/bash-completion/completions/sb.bash")
+	fmt.Println("Skipped zsh completion: shell is not installed")
+	return 0
+}
+
+func answerAsFakeBinary() int {
+	answer, _, ok := fakeAnswers()
+	if !ok {
+		return 92
+	}
 	if answer == "hang" {
 		time.Sleep(time.Minute)
 	}
@@ -64,8 +106,17 @@ func answerAsFakeBinary() int {
 	return 0
 }
 
-// fakeBinary returns an executable that gives answer to `version --json`.
+// fakeBinary returns an executable that gives answer to `version --json`
+// and whose `completion install` succeeds.
 func fakeBinary(t *testing.T, answer string) []byte {
+	t.Helper()
+	return fakeBinaryWithCompletion(t, answer, "ok")
+}
+
+// fakeBinaryWithCompletion returns an executable that gives answer to `version
+// --json` and whose `completion install` behaves as completion says: ok, fail
+// or hang.
+func fakeBinaryWithCompletion(t *testing.T, answer, completion string) []byte {
 	t.Helper()
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Skip("released sb binaries are linux/amd64")
@@ -78,7 +129,7 @@ func fakeBinary(t *testing.T, answer string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return append(append(content, fakeBinaryMarker...), answer...)
+	return append(append(content, fakeBinaryMarker...), answer+"\x00"+completion...)
 }
 
 func versionJSON(version, channel string) string {
@@ -308,20 +359,99 @@ func TestRunHandsOffToStableSBRust(t *testing.T) {
 	}
 }
 
-// sb-go's completion files call a command the new sb doesn't have; its `sb
-// update` replaces them.
-func TestRunNamesTheNextStepAfterHandoff(t *testing.T) {
+// recordCompletion returns the file that the fake's `completion install`
+// writes to when it runs.
+func recordCompletion(t *testing.T) string {
+	t.Helper()
+	record := filepath.Join(t.TempDir(), "completion-install")
+	t.Setenv(fakeRecordVariable, record)
+	return record
+}
+
+// sb-go's completion files call a command the new sb doesn't have, so the new
+// sb replaces them as soon as it is in place, whatever the user runs next.
+func TestRunInstallsCompletionOfNewSB(t *testing.T) {
+	for name, message := range map[string]string{"sb update": "Re-run the update command", "sb self-update": ""} {
+		t.Run(name, func(t *testing.T) {
+			record := recordCompletion(t)
+			fake := newFakeReleases(t)
+			want := publishHandoff(t, fake)
+			sb := newInstalledSB(t, fake)
+			sb.options.OptionalMessage = message
+
+			if updated, err := sb.run(t.Context()); err != nil || !updated {
+				t.Fatalf("Run() = %t, %v", updated, err)
+			}
+			sb.requireInstalled(want)
+			ranAs, err := os.ReadFile(record)
+			if err != nil {
+				t.Fatalf("completion install did not run: %v", err)
+			}
+			if string(ranAs) != sb.target {
+				t.Fatalf("completion install ran as %q, want the installed %q", ranAs, sb.target)
+			}
+			if !slices.Contains(sb.reporter.infos, "Installed bash completion: /usr/local/share/bash-completion/completions/sb.bash") ||
+				!slices.Contains(sb.reporter.infos, "Skipped zsh completion: shell is not installed") {
+				t.Fatalf("infos = %q, want the output of completion install", sb.reporter.infos)
+			}
+			var wantWarnings []string
+			if message != "" {
+				wantWarnings = []string{message}
+			}
+			if !slices.Equal(sb.reporter.warnings, wantWarnings) {
+				t.Fatalf("warnings = %q, want %q", sb.reporter.warnings, wantWarnings)
+			}
+		})
+	}
+}
+
+// The new sb is in place either way; only completion is left to do.
+func TestRunKeepsHandoffWhenCompletionInstallFails(t *testing.T) {
+	for name, behaviour := range map[string]string{"fails": "fail", "does not finish": "hang"} {
+		t.Run(name, func(t *testing.T) {
+			original := completionTimeout
+			completionTimeout = 200 * time.Millisecond
+			t.Cleanup(func() { completionTimeout = original })
+			recordCompletion(t)
+			fake := newFakeReleases(t)
+			content := fakeBinaryWithCompletion(t, versionJSON("1.0.0", "release"), behaviour)
+			fake.list(sbRustPath, Release{TagName: "1.0.0", Assets: []Asset{
+				fake.publish("sb-rust", "1.0.0", "sb_linux_amd64", content),
+			}})
+			publishNewerSBGo(t, fake)
+			sb := newInstalledSB(t, fake)
+
+			updated, err := sb.run(t.Context())
+			if err != nil || !updated {
+				t.Fatalf("Run() = %t, %v", updated, err)
+			}
+			sb.requireInstalled(content)
+			if len(sb.reporter.warnings) != 1 || !strings.Contains(sb.reporter.warnings[0], "sudo sb completion install") ||
+				strings.Contains(sb.reporter.warnings[0], "\n") {
+				t.Fatalf("warnings = %q, want one naming sudo sb completion install", sb.reporter.warnings)
+			}
+			if behaviour == "fail" && !slices.Contains(sb.reporter.infos, "✗ could not write /etc/fish/completions/sb.fish") {
+				t.Fatalf("infos = %q, want the output of completion install", sb.reporter.infos)
+			}
+		})
+	}
+}
+
+// Only a binary that replaced sb-go installs its completion.
+func TestRunInstallsNoCompletionWithoutHandoff(t *testing.T) {
+	record := recordCompletion(t)
 	fake := newFakeReleases(t)
-	content := fakeBinary(t, versionJSON("1.0.0", "release"))
-	fake.list(sbRustPath, Release{TagName: "v1.0.0", Assets: []Asset{
-		fake.publish("sb-rust", "v1.0.0", "sb_linux_amd64", content),
+	fake.list(sbRustPath, Release{TagName: "1.0.0", Assets: []Asset{
+		fake.publish("sb-rust", "1.0.0", "sb_linux_amd64", fakeBinary(t, versionJSON("1.0.0", "beta"))),
 	}})
+	want := publishNewerSBGo(t, fake)
 	sb := newInstalledSB(t, fake)
 	if updated, err := sb.run(t.Context()); err != nil || !updated {
 		t.Fatalf("Run() = %t, %v", updated, err)
 	}
-	if len(sb.reporter.warnings) != 1 || !strings.Contains(sb.reporter.warnings[0], "sb update") {
-		t.Fatalf("warnings = %q, want the next step", sb.reporter.warnings)
+	sb.requireInstalled(want)
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completion install ran without a hand-off: %v", err)
 	}
 }
 

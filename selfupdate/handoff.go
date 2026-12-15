@@ -23,8 +23,9 @@ const handoffChannel = "release"
 
 // Replaced in tests.
 var (
-	activateHandoff = release.Activate
-	trialRunTimeout = 10 * time.Second
+	activateHandoff   = release.Activate
+	trialRunTimeout   = 10 * time.Second
+	completionTimeout = time.Minute
 )
 
 type handoffResult int
@@ -95,14 +96,38 @@ func handOff(ctx context.Context, source *Source, reporter Reporter, options Opt
 	}
 
 	reporter.Info(fmt.Sprintf("Successfully moved to the new sb, version %s", latest.Version))
+	installCompletion(ctx, target, reporter)
 	if options.OptionalMessage != "" {
 		reporter.Warning(options.OptionalMessage)
-	} else {
-		// sb-go's completion files don't work with the new sb, whose update
-		// replaces them.
-		reporter.Warning("Run sb update to finish the move")
 	}
 	return handoffDone, nil
+}
+
+// installCompletion replaces sb-go's shell completion, which calls commands
+// the new sb doesn't have, with the new sb's for every installed shell. The
+// move is done either way.
+func installCompletion(ctx context.Context, target string, reporter Reporter) {
+	ctx, cancel := context.WithTimeout(ctx, completionTimeout)
+	defer cancel()
+	result, err := executor.Run(ctx, target,
+		executor.WithArgs("completion", "install"),
+		executor.WithWorkingDir("/"),
+		executor.WithOutputMode(executor.OutputModeCombined),
+	)
+	if result != nil {
+		for line := range strings.Lines(string(result.Combined)) {
+			if line = strings.TrimSpace(line); line != "" {
+				reporter.Info(line)
+			}
+		}
+	}
+	if err == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		err = fmt.Errorf("it did not finish: %w", ctx.Err())
+	}
+	reporter.Warning(fmt.Sprintf("Could not install shell completion for the new sb (%s); run sudo sb completion install", release.Summarize(err)))
 }
 
 // selectHandoff returns sb-rust's newest regular release. A prerelease tag
