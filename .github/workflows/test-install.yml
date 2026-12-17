@@ -15,10 +15,14 @@ on:
       - '.github/workflows/test-install.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test-install:
     name: Test install.sh with ${{ matrix.download-tool }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +32,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Test installer Ubuntu policy
         run: ./scripts/test-install-os-policy.sh

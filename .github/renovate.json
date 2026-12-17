@@ -1,110 +1,204 @@
 {
-    "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-    "extends": [
-        "config:recommended",
-        ":semanticCommits",
-        ":separateMajorReleases",
-        ":ignoreUnstable"
-    ],
-    "prConcurrentLimit": 0,
-    "prHourlyLimit": 0,
-    "ansible": {
-        "enabled": false
-    },
-    "docker": {
-        "pinDigests": false
-    },
-    "labels": [
-        "dependencies"
-    ],
-    "packageRules": [
-        {
-            "description": "Major GitHub Actions updates",
-            "matchManagers": [
-                "github-actions"
-            ],
-            "matchUpdateTypes": [
-                "major"
-            ],
-            "labels": [
-                "dependencies",
-                "github-actions",
-                "major"
-            ]
-        },
-        {
-            "description": "GitHub Actions updates",
-            "matchManagers": [
-                "github-actions"
-            ],
-            "groupName": "github-actions",
-            "matchUpdateTypes": [
-                "minor",
-                "patch"
-            ],
-            "labels": [
-                "dependencies",
-                "github-actions"
-            ]
-        },
-        {
-            "description": "Go module updates",
-            "matchManagers": [
-                "gomod"
-            ],
-            "groupName": "go-modules",
-            "matchUpdateTypes": [
-                "minor",
-                "patch"
-            ],
-            "labels": [
-                "dependencies",
-                "go"
-            ]
-        },
-        {
-            "description": "Major Go module updates",
-            "matchManagers": [
-                "gomod"
-            ],
-            "matchUpdateTypes": [
-                "major"
-            ],
-            "labels": [
-                "dependencies",
-                "go",
-                "major"
-            ]
-        }
-    ],
-    "rebaseWhen": "conflicted",
-    "vulnerabilityAlerts": {
-        "enabled": true,
-        "addLabels": [
-            "security",
-            "vulnerability"
-        ]
-    },
-    "commitMessageAction": "Update",
-    "commitMessageTopic": "{{depName}}",
-    "commitMessageExtra": "to {{newVersion}}",
-    "prBodyTemplate": "{{{header}}}{{{table}}}{{{notes}}}{{{changelogs}}}{{{configDescription}}}{{{controls}}}{{{footer}}}",
-    "lockFileMaintenance": {
-        "enabled": true
-    },
-    "customManagers": [
-        {
-            "customType": "regex",
-            "description": "Pinned uv runtime",
-            "managerFilePatterns": [
-                "/(^|/)buildinfo/runtime\\.go$/"
-            ],
-            "matchStrings": [
-                "uvVersion\\s*=\\s*\"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
-            ],
-            "depNameTemplate": "uv",
-            "datasourceTemplate": "pypi",
-            "versioningTemplate": "pep440"
-        }
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    ":separateMajorReleases",
+    ":ignoreUnstable",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "prConcurrentLimit": 0,
+  "prHourlyLimit": 0,
+  "ansible": {
+    "enabled": false
+  },
+  "labels": [
+    "dependencies"
+  ],
+  "rebaseWhen": "conflicted",
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": "0 days",
+    "addLabels": [
+      "security",
+      "vulnerability"
     ]
+  },
+  "packageRules": [
+    {
+      "description": "Tidy Go module files and rewrite import paths on major updates to satisfy CI",
+      "matchManagers": [
+        "gomod"
+      ],
+      "postUpdateOptions": [
+        "gomodTidy",
+        "gomodUpdateImportPaths"
+      ]
+    },
+    {
+      "description": "Automerge non-major updates once CI tests pass",
+      "matchUpdateTypes": [
+        "digest",
+        "pinDigest",
+        "patch",
+        "minor"
+      ],
+      "automerge": true,
+      "automergeType": "pr",
+      "automergeStrategy": "rebase",
+      "platformAutomerge": false,
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "Bump the go directive in go.mod; CI installs the Go release it names",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "golang"
+      ],
+      "matchDepNames": [
+        "go"
+      ],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Go patch releases carry stdlib security fixes, so skip the release age wait",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "golang"
+      ],
+      "matchDepNames": [
+        "go"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "minimumReleaseAge": "0 days"
+    },
+    {
+      "description": "Major GitHub Actions updates",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "labels": [
+        "dependencies",
+        "github-actions",
+        "major"
+      ]
+    },
+    {
+      "description": "Batch non-major GitHub Actions updates weekly; majors stay separate manual PRs",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "CI tooling",
+      "schedule": [
+        "* 0-5 * * 1"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pinDigest",
+        "minor",
+        "patch"
+      ],
+      "labels": [
+        "dependencies",
+        "github-actions"
+      ]
+    },
+    {
+      "description": "Batch non-major Renovate validator updates with CI tooling",
+      "matchPackageNames": [
+        "renovate"
+      ],
+      "groupName": "CI tooling",
+      "schedule": [
+        "* 0-5 * * 1"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ]
+    },
+    {
+      "description": "Digest pins keep the current release and have no release timestamp, so skip the release age wait",
+      "matchUpdateTypes": [
+        "pinDigest"
+      ],
+      "minimumReleaseAge": "0 days"
+    },
+    {
+      "description": "Go module updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "!golang"
+      ],
+      "groupName": "go-modules",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "labels": [
+        "dependencies",
+        "go"
+      ]
+    },
+    {
+      "description": "Major Go module updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "labels": [
+        "dependencies",
+        "go",
+        "major"
+      ]
+    }
+  ],
+  "commitMessageAction": "Update",
+  "commitMessageTopic": "{{depName}}",
+  "commitMessageExtra": "to {{newVersion}}",
+  "prBodyTemplate": "{{{header}}}{{{table}}}{{{notes}}}{{{changelogs}}}{{{configDescription}}}{{{controls}}}{{{footer}}}",
+  "lockFileMaintenance": {
+    "enabled": true
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Pinned uv runtime",
+      "managerFilePatterns": [
+        "/(^|/)buildinfo/runtime\\.go$/"
+      ],
+      "matchStrings": [
+        "uvVersion\\s*=\\s*\"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "uv",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Renovate release that validates this config in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/renovate-config\\.yml$/"
+      ],
+      "matchStrings": [
+        "RENOVATE_VERSION: (?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "renovate",
+      "datasourceTemplate": "npm"
+    }
+  ]
 }
