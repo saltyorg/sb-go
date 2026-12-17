@@ -12,7 +12,7 @@ import (
 
 	"github.com/saltyorg/sb-go/layout"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/sys/unix"
 )
 

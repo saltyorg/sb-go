@@ -15,7 +15,7 @@ import (
 	"github.com/saltyorg/sb-go/layout"
 	"github.com/saltyorg/sb-go/terminal"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/sys/unix"
 )
 
